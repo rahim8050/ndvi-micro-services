@@ -41,6 +41,8 @@ pub struct CurrentWeather {
     pub observed_at: DateTime<FixedOffset>,
     pub temperature_c: Option<f64>,
     pub wind_speed_mps: Option<f64>,
+    pub soil_moisture_0_1cm: Option<f64>,
+    pub soil_moisture_9_27cm: Option<f64>,
     pub source: ProviderName,
 }
 

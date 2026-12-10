@@ -54,12 +54,21 @@ async fn weather_current(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    let farm_id = match parse_farm_id(&params) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let params = match parse_base_params(&params, &state.config) {
         Ok(value) => value,
         Err(response) => return response,
     };
 
-    let cache_key = format!("weather:current:{}", params.cache_key_segment());
+    let mut cache_key = format!("weather:current:{}", params.cache_key_segment());
+    if let Some(farm_id) = farm_id {
+        // Per-farm segment so each farm's fresh fetch persists its own
+        // attributed rows (shared coords would otherwise starve farms).
+        cache_key.push_str(&format!(":farm:{farm_id}"));
+    }
     let current = match state.cache.get_current(&cache_key) {
         Some(value) => value,
         None => {
@@ -71,6 +80,7 @@ async fn weather_current(
                         value.clone(),
                         state.config.cache_ttl_current_s,
                     );
+                    spawn_soil_moisture_persist(&state, farm_id, &params, &value);
                     value
                 }
                 Err(err) => return provider_error(err),
@@ -81,6 +91,33 @@ async fn weather_current(
     let payload = CurrentWeatherResponse::from(current);
     let envelope = Envelope::success("OK", payload);
     (StatusCode::OK, Json(envelope)).into_response()
+}
+
+/// Fire-and-forget soil-moisture persistence on fresh fetches only
+/// (cache hits already have rows for this observed_at).
+fn spawn_soil_moisture_persist(
+    state: &AppState,
+    farm_id: Option<i64>,
+    params: &ValidatedBaseParams,
+    current: &crate::types::CurrentWeather,
+) {
+    if !state.config.soil_moisture_persist {
+        return;
+    }
+    let Some(pool) = state.django_pool.clone() else {
+        tracing::debug!("soil_moisture.persist_skipped reason=no_django_pool");
+        return;
+    };
+    let lat = params.lat;
+    let lon = params.lon;
+    let current = current.clone();
+    tokio::spawn(async move {
+        if let Err(err) =
+            crate::soil_moisture::persist_samples(&pool, farm_id, lat, lon, &current).await
+        {
+            tracing::warn!(error = ?err, "soil_moisture.persist_failed");
+        }
+    });
 }
 
 async fn weather_daily(
@@ -316,6 +353,26 @@ impl ValidatedHourlyParams {
     }
 }
 
+/// Optional farm attribution for soil-moisture persistence. Invalid
+/// values are rejected (the Django proxy always sends a positive id).
+fn parse_farm_id(params: &HashMap<String, String>) -> Result<Option<i64>, Response> {
+    let Some(raw) = params.get("farm_id") else {
+        return Ok(None);
+    };
+    match raw.parse::<i64>() {
+        Ok(value) if value > 0 => Ok(Some(value)),
+        _ => {
+            let mut errors: Map<String, Value> = Map::new();
+            push_error(&mut errors, "farm_id", "A valid integer is required.");
+            Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "Request failed",
+                Value::Object(errors),
+            ))
+        }
+    }
+}
+
 fn parse_base_params(
     params: &HashMap<String, String>,
     config: &WeatherConfig,
@@ -540,16 +597,28 @@ struct CurrentWeatherResponse {
     observed_at: DateTime<FixedOffset>,
     temperature_c: Option<f64>,
     wind_speed_mps: Option<f64>,
+    soil_moisture_0_1cm: Option<f64>,
+    soil_moisture_9_27cm: Option<f64>,
     source: String,
+    soil_moisture_kind: Option<String>,
 }
 
 impl From<crate::types::CurrentWeather> for CurrentWeatherResponse {
     fn from(value: crate::types::CurrentWeather) -> Self {
+        let soil_moisture_kind =
+            if value.soil_moisture_0_1cm.is_some() || value.soil_moisture_9_27cm.is_some() {
+                Some("model".to_string())
+            } else {
+                None
+            };
         Self {
             observed_at: value.observed_at,
             temperature_c: value.temperature_c,
             wind_speed_mps: value.wind_speed_mps,
+            soil_moisture_0_1cm: value.soil_moisture_0_1cm,
+            soil_moisture_9_27cm: value.soil_moisture_9_27cm,
             source: value.source.as_str().to_string(),
+            soil_moisture_kind,
         }
     }
 }
@@ -667,7 +736,7 @@ struct HourlyForecastData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use chrono::{NaiveDate, TimeZone};
 
     #[test]
     fn daily_forecast_response_includes_wind_speed_max_mps() {
@@ -681,6 +750,7 @@ mod tests {
             cache_ttl_daily_s: 900,
             cache_ttl_weekly_s: 1800,
             cache_ttl_hourly_s: 600,
+            soil_moisture_persist: true,
         };
         let forecast = DailyForecast {
             day: NaiveDate::from_ymd_opt(2026, 2, 28).expect("valid date"),
@@ -712,6 +782,7 @@ mod tests {
             cache_ttl_daily_s: 900,
             cache_ttl_weekly_s: 1800,
             cache_ttl_hourly_s: 600,
+            soil_moisture_persist: true,
         };
         let forecast = DailyForecast {
             day: NaiveDate::from_ymd_opt(2026, 2, 28).expect("valid date"),
@@ -729,5 +800,65 @@ mod tests {
         );
         let json = serde_json::to_value(response).expect("serializes");
         assert!(json["wind_speed_max_mps"].is_null());
+    }
+
+    fn sample_current(sm01: Option<f64>, sm927: Option<f64>) -> crate::types::CurrentWeather {
+        let offset = chrono::FixedOffset::east_opt(3 * 3600).expect("valid offset");
+        crate::types::CurrentWeather {
+            observed_at: offset
+                .with_ymd_and_hms(2026, 12, 10, 15, 30, 0)
+                .single()
+                .expect("valid datetime"),
+            temperature_c: Some(20.5),
+            wind_speed_mps: Some(4.2),
+            soil_moisture_0_1cm: sm01,
+            soil_moisture_9_27cm: sm927,
+            source: ProviderName::OpenMeteo,
+        }
+    }
+
+    #[test]
+    fn current_weather_response_includes_soil_fields() {
+        let response = CurrentWeatherResponse::from(sample_current(Some(0.44), Some(0.31)));
+        let json = serde_json::to_value(response).expect("serializes");
+        assert_eq!(json["soil_moisture_0_1cm"].as_f64(), Some(0.44));
+        assert_eq!(json["soil_moisture_9_27cm"].as_f64(), Some(0.31));
+        assert_eq!(json["soil_moisture_kind"], "model");
+        assert_eq!(json["temperature_c"].as_f64(), Some(20.5));
+        assert_eq!(json["source"], "open_meteo");
+    }
+
+    #[test]
+    fn current_weather_response_null_soil_fields_serialize_as_null() {
+        let response = CurrentWeatherResponse::from(sample_current(None, None));
+        let json = serde_json::to_value(response).expect("serializes");
+        assert!(json["soil_moisture_0_1cm"].is_null());
+        assert!(json["soil_moisture_9_27cm"].is_null());
+        assert!(json["soil_moisture_kind"].is_null());
+    }
+
+    #[test]
+    fn parse_farm_id_absent_is_ok_none() {
+        let params = HashMap::new();
+        assert_eq!(parse_farm_id(&params).expect("valid"), None);
+    }
+
+    #[test]
+    fn parse_farm_id_accepts_positive_integer() {
+        let mut params = HashMap::new();
+        params.insert("farm_id".to_string(), "52".to_string());
+        assert_eq!(parse_farm_id(&params).expect("valid"), Some(52));
+    }
+
+    #[test]
+    fn parse_farm_id_rejects_invalid_values() {
+        for raw in ["abc", "0", "-3", "1.5", ""] {
+            let mut params = HashMap::new();
+            params.insert("farm_id".to_string(), raw.to_string());
+            assert!(
+                parse_farm_id(&params).is_err(),
+                "expected error for farm_id={raw:?}"
+            );
+        }
     }
 }

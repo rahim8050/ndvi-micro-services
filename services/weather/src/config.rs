@@ -11,6 +11,7 @@ pub struct WeatherConfig {
     pub cache_ttl_daily_s: u64,
     pub cache_ttl_weekly_s: u64,
     pub cache_ttl_hourly_s: u64,
+    pub soil_moisture_persist: bool,
 }
 
 impl WeatherConfig {
@@ -52,6 +53,16 @@ impl WeatherConfig {
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(600);
+        // Mirrors Django's WEATHER_SOIL_MOISTURE_PERSIST (default true).
+        let soil_moisture_persist = std::env::var("WEATHER_SOIL_MOISTURE_PERSIST")
+            .map(|value| {
+                let normalized = value.trim().to_ascii_lowercase();
+                !matches!(
+                    normalized.as_str(),
+                    "0" | "false" | "no" | "n" | "f" | "off"
+                )
+            })
+            .unwrap_or(true);
 
         Ok(Self {
             default_tz,
@@ -63,6 +74,7 @@ impl WeatherConfig {
             cache_ttl_daily_s,
             cache_ttl_weekly_s,
             cache_ttl_hourly_s,
+            soil_moisture_persist,
         })
     }
 

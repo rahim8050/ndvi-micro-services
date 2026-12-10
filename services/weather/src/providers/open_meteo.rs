@@ -45,11 +45,20 @@ impl OpenMeteoProvider {
         }
     }
 
+    // Open-Meteo soil layers (m³/m³). Surface + shallow root zone for
+    // SAR Cal/Val context only — model output, not field measurement.
+    const SOIL_HOURLY_VARS: &str = "soil_moisture_0_to_1cm,soil_moisture_9_to_27cm";
+
     pub async fn current(&self, loc: &Location) -> Result<CurrentWeather, ProviderError> {
+        // Soil moisture is hourly upstream; pull a short past window and
+        // take the latest sample at/before "now" alongside current T/wind.
         let params = [
             ("latitude", loc.lat.to_string()),
             ("longitude", loc.lon.to_string()),
             ("current", "temperature_2m,wind_speed_10m".to_string()),
+            ("hourly", Self::SOIL_HOURLY_VARS.to_string()),
+            ("past_hours", "24".to_string()),
+            ("forecast_hours", "1".to_string()),
             ("timezone", loc.tz_name.clone()),
         ];
 
@@ -71,10 +80,15 @@ impl OpenMeteoProvider {
             .and_then(|obj| obj.get("wind_speed_10m"))
             .and_then(to_f64);
 
+        let hourly_block = payload.get("hourly").and_then(|v| v.as_object());
+        let (soil_0_1, soil_9_27) = latest_soil_moisture(hourly_block, observed_at, loc.tz);
+
         Ok(CurrentWeather {
             observed_at,
             temperature_c: temperature,
             wind_speed_mps: wind_speed,
+            soil_moisture_0_1cm: soil_0_1,
+            soil_moisture_9_27cm: soil_9_27,
             source: ProviderName::OpenMeteo,
         })
     }
@@ -247,6 +261,48 @@ fn list_value(values: Option<&Value>, idx: usize) -> Option<f64> {
     let array = values.and_then(|v| v.as_array())?;
     let value = array.get(idx)?;
     to_f64(value)
+}
+
+/// Latest non-null soil moisture at/before `observed_at`.
+///
+/// Falls back to the first available hour when every past sample is
+/// after `observed_at` (clock skew between API and local time).
+fn latest_soil_moisture(
+    hourly_block: Option<&Map<String, Value>>,
+    observed_at: DateTime<FixedOffset>,
+    tz: Tz,
+) -> (Option<f64>, Option<f64>) {
+    let Some(block) = hourly_block else {
+        return (None, None);
+    };
+    let times = block.get("time").and_then(|v| v.as_array());
+    let sm01_list = block.get("soil_moisture_0_to_1cm");
+    let sm927_list = block.get("soil_moisture_9_to_27cm");
+
+    let Some(times) = times else {
+        return (None, None);
+    };
+
+    let mut best_idx: Option<usize> = None;
+    let mut best_ts: Option<DateTime<FixedOffset>> = None;
+    for (idx, raw_time) in times.iter().enumerate() {
+        let ts = raw_time
+            .as_str()
+            .and_then(|raw| parse_datetime(raw, tz))
+            .filter(|ts| *ts <= observed_at);
+        let Some(ts) = ts else { continue };
+        if best_ts.is_none_or(|best| ts >= best) {
+            best_ts = Some(ts);
+            best_idx = Some(idx);
+        }
+    }
+
+    let idx = match best_idx {
+        Some(idx) => idx,
+        None if !times.is_empty() => 0,
+        None => return (None, None),
+    };
+    (list_value(sm01_list, idx), list_value(sm927_list, idx))
 }
 
 fn to_f64(value: &Value) -> Option<f64> {

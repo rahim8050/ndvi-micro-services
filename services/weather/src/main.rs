@@ -15,6 +15,7 @@ mod metrics;
 mod providers;
 mod routes;
 mod services;
+mod soil_moisture;
 mod state;
 mod types;
 
@@ -28,6 +29,25 @@ async fn main() {
     let pool = db::create_pool(&database_url)
         .await
         .expect("failed to connect to database");
+
+    // Optional second pool for soil-moisture persistence into the Django
+    // DB. Unset/unreachable disables persistence without failing startup.
+    let django_pool = match env::var("DJANGO_DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => match db::create_pool(&url).await {
+            Ok(django_pool) => Some(django_pool),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "django db connect failed; soil moisture persistence disabled"
+                );
+                None
+            }
+        },
+        _ => {
+            tracing::info!("DJANGO_DATABASE_URL not set; soil moisture persistence disabled");
+            None
+        }
+    };
 
     let weather_config = config::WeatherConfig::from_env().expect("invalid weather configuration");
     let providers = providers::Providers::from_env();
@@ -49,6 +69,7 @@ async fn main() {
 
     let state = state::AppState {
         pool,
+        django_pool,
         config: weather_config,
         providers,
         cache: cache::WeatherResponseCache::new(),

@@ -61,6 +61,8 @@ impl NasaPowerProvider {
             observed_at,
             temperature_c: temperature,
             wind_speed_mps: None,
+            soil_moisture_0_1cm: None,
+            soil_moisture_9_27cm: None,
             source: ProviderName::NasaPower,
         })
     }
