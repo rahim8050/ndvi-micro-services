@@ -16,10 +16,11 @@ use crate::{
     lst::run_pipeline_lst,
     metrics,
     models::{
-        ComputeRequest, LstRequest, NdviInput, PreprocessRequest, SpectralRequest, StatsRequest,
-        StatsResponse,
+        ComputeRequest, LstRequest, NdviInput, PreprocessRequest, SifRequest, SpectralRequest,
+        StatsRequest, StatsResponse,
     },
     pipeline::{run_pipeline, run_pipeline_sar},
+    sif::run_pipeline_sif,
     spectral::run_pipeline_spectral,
 };
 use ndarray::Array2;
@@ -44,6 +45,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/compute", post(compute))
         .route("/api/v1/spectral", post(spectral))
         .route("/api/v1/lst", post(lst))
+        .route("/api/v1/sif", post(sif))
         .route("/api/v1/stats", post(stats))
         .route_layer(middleware::from_fn(metrics::metrics_middleware))
         .with_state(state)
@@ -507,6 +509,36 @@ async fn lst(Json(payload): Json<LstRequest>) -> Response {
         }
     };
     metrics::observe_lst(start.elapsed().as_secs_f64());
+
+    (
+        StatusCode::OK,
+        Json(Envelope::success("OK", serde_json::json!(result))),
+    )
+        .into_response()
+}
+
+/// SIF zonal statistics (mean/min/max) over a fluorescence grid that
+/// Django already downloaded, QA-gated, and extracted. Offloads the
+/// pixel scan from the Python worker; falls back to Python numpy on
+/// HTTP error.
+async fn sif(Json(payload): Json<SifRequest>) -> Response {
+    let start = std::time::Instant::now();
+    let result = match tokio::task::spawn_blocking(move || run_pipeline_sif(&payload)).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            let body = Envelope::failure("Validation error", Some(json!({"detail": err})));
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = ?err, "blocking sif task failed");
+            let body = Envelope::failure(
+                "Internal Error",
+                Some(json!({"detail": "sif computation failed"})),
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
+        }
+    };
+    metrics::observe_sif(start.elapsed().as_secs_f64());
 
     (
         StatusCode::OK,

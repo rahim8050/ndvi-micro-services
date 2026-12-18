@@ -210,6 +210,35 @@ pub struct LstResponse {
     pub processing_ms: f64,
 }
 
+// ── Sun-Induced Fluorescence (SIF) zonal stats ───────────────────────
+
+/// Request for SIF zonal statistics over a flat fluorescence grid.
+/// Python downloads/opens the TROPOSIF product, applies the NASA
+/// `qa_value` gate and the farm-polygon mask, then ships the extracted
+/// SIF array; Rust only computes mean/min/max over valid pixels.
+#[derive(Debug, Deserialize)]
+pub struct SifRequest {
+    /// Flattened SIF values (row-major, mW/m²/sr/nm). `null` (or NaN)
+    /// marks invalid pixels — JSON has no NaN token, so Django sends
+    /// nulls for QA-gated or non-finite samples.
+    pub values: Vec<Option<f32>>,
+    pub width: usize,
+    pub height: usize,
+    /// Optional farm-polygon mask (`true` = pixel inside the farm).
+    /// Length must equal `width * height` when present.
+    #[serde(default)]
+    pub mask: Option<Vec<bool>>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct SifResponse {
+    pub mean: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub sample_count: u64,
+    pub processing_ms: f64,
+}
+
 // ── Sample statistics (mode etc.) ────────────────────────────────────
 
 /// Request for sample-level statistics over a flat numeric series

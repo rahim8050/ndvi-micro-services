@@ -51,6 +51,7 @@ All endpoints return a consistent envelope:
 - `POST /api/v1/spectral` – optical/spectral index stats from named band arrays (e.g. `B04`, `B08`); supports cloud mask, nodata, and farm-polygon mask (used by Django `RustSpectralEngine`)
 - `POST /api/v1/stats` – sample-level statistics (mode, counts) over a flat numeric series
 - `POST /api/v1/lst` – LST zonal statistics (mean/min/max) over a temperature grid Django already downloaded and extracted (used by Django `rust_lst.py`)
+- `POST /api/v1/sif` – SIF zonal statistics (mean/min/max) over a fluorescence grid Django already downloaded, `qa_value`-gated, and extracted (used by Django `rust_sif.py`)
 - `GET /api/v1/` – API discovery
 - `GET /healthz` – liveness
 - `GET /metrics` – Prometheus metrics

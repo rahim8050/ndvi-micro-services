@@ -20,6 +20,7 @@ pub mod metrics;
 pub mod models;
 pub mod pipeline;
 pub mod routes;
+pub mod sif;
 pub mod spectral;
 
 pub async fn run() {
