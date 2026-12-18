@@ -168,6 +168,19 @@ mod tests {
     }
 
     #[test]
+    fn test_mask_and_qa_nulls_combined() {
+        // Geometry enforced together with the QA gate: only pixels
+        // inside the farm AND present in the grid are counted.
+        let mut req = base_request(vec![Some(1.2), None, Some(1.4), Some(1.6)], 2, 2);
+        req.mask = Some(vec![true, true, false, true]);
+        let res = run_pipeline_sif(&req).unwrap();
+        assert_eq!(res.sample_count, 2);
+        assert_close(res.mean, 1.4);
+        assert_close(res.min, 1.2);
+        assert_close(res.max, 1.6);
+    }
+
+    #[test]
     fn test_infinity_excluded() {
         let req = base_request(
             vec![
