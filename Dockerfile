@@ -1,4 +1,4 @@
-FROM rust:1.88 AS chef
+FROM rust:1.100.1 AS chef
 WORKDIR /app
 RUN cargo install --locked cargo-chef
 
