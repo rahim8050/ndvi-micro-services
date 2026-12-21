@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -30,6 +30,12 @@ pub fn router(state: AppState) -> Router {
         .ok()
         .and_then(|val| val.parse().ok())
         .unwrap_or(32);
+    // Full S3 LST granules (~1400×1400 float grid + mask) exceed axum's
+    // default 2 MiB Json body limit and were rejected with HTTP 413.
+    let lst_body_limit: usize = std::env::var("LST_BODY_LIMIT_BYTES")
+        .ok()
+        .and_then(|val| val.parse().ok())
+        .unwrap_or(64 * 1024 * 1024);
 
     Router::new()
         .route("/", get(index))
@@ -44,7 +50,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/compute", post(compute))
         .route("/api/v1/spectral", post(spectral))
-        .route("/api/v1/lst", post(lst))
+        .route(
+            "/api/v1/lst",
+            post(lst).layer(DefaultBodyLimit::max(lst_body_limit)),
+        )
         .route("/api/v1/sif", post(sif))
         .route("/api/v1/stats", post(stats))
         .route_layer(middleware::from_fn(metrics::metrics_middleware))
@@ -585,5 +594,77 @@ mod stats_tests {
         let res = compute_mode_stats(&[f64::NAN, f64::INFINITY, 1.0], Some(2));
         assert_eq!(res.mode, Some(1.0));
         assert_eq!(res.sample_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod lst_body_limit_tests {
+    use super::router;
+    use crate::db::AppState;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use sqlx::postgres::PgPool;
+    use tower::ServiceExt;
+
+    fn test_app() -> axum::Router {
+        let pool = PgPool::connect_lazy("postgres://localhost/ndvi_test")
+            .expect("lazy pool should not connect");
+        router(AppState { pool })
+    }
+
+    /// Payload larger than axum's default 2 MiB Json body limit.
+    /// Regression: full S3 LST granules were rejected with HTTP 413.
+    #[tokio::test]
+    async fn lst_accepts_payload_over_default_2mb_limit() {
+        let width = 800usize;
+        let height = 800usize;
+        let values: Vec<Option<f32>> = (0..width * height)
+            .map(|i| Some((i % 1000) as f32 + 0.123456))
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "values": values,
+            "width": width,
+            "height": height,
+        }))
+        .expect("serialize lst payload");
+        assert!(
+            body.len() > 2 * 1024 * 1024,
+            "test payload must exceed the default 2 MiB limit, got {} bytes",
+            body.len()
+        );
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/lst")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("build request");
+
+        let response = test_app().oneshot(request).await.expect("serve");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "large LST payload must not be rejected with 413"
+        );
+    }
+
+    #[tokio::test]
+    async fn lst_rejects_mismatched_dimensions() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "values": [1.0, 2.0, 3.0],
+            "width": 2,
+            "height": 2,
+        }))
+        .expect("serialize");
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/lst")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("build request");
+
+        let response = test_app().oneshot(request).await.expect("serve");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
