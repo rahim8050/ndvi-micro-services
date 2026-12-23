@@ -23,7 +23,9 @@ COPY services ./services
 COPY src ./src
 RUN cargo build --release -p ndvi-service --bin ndvi-service
 
-FROM debian:bookworm-slim AS runtime
+# Must match the builder's Debian (rust:1.100.1 is trixie/GLIBC ≥2.38);
+# bookworm's GLIBC 2.36 cannot run binaries linked against 2.38+.
+FROM debian:trixie-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*

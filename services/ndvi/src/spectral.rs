@@ -94,7 +94,19 @@ pub fn run_pipeline_spectral(req: &SpectralRequest) -> Result<SpectralResponse, 
     let (sum, min, max, count) = compute_stats_par(&index, &valid_mask);
     let cloud_count = cloud_mask.iter().filter(|&&v| v).count() as f64;
     let cloud_fraction = cloud_count / total_pixels;
-    let valid_pixel_fraction = (count as f64) / total_pixels;
+    // When a geometry mask is present, report coverage against the farm
+    // footprint (same denominator as pipeline.rs) — not the padded raster
+    // window — so thin polygons are not spuriously flagged as low-coverage.
+    let coverage_pixels = if req.mask.is_some() {
+        geometry_mask.iter().filter(|&&inside| inside).count() as f64
+    } else {
+        total_pixels
+    };
+    let valid_pixel_fraction = if coverage_pixels > 0.0 {
+        (count as f64) / coverage_pixels
+    } else {
+        0.0
+    };
 
     Ok(SpectralResponse {
         mean: if count > 0 {
@@ -124,114 +136,124 @@ fn normalize_bands_if_needed(bands: &mut HashMap<String, Array2<f32>>) {
     }
 }
 
+/// Look up a required band without panicking on missing keys.
+fn require_band<'a>(
+    bands: &'a HashMap<String, Array2<f32>>,
+    name: &str,
+) -> Result<&'a Array2<f32>, String> {
+    bands
+        .get(name)
+        .ok_or_else(|| format!("missing required band '{}'", name))
+}
+
 /// Dispatch to the correct per-index formula.
 fn compute_spectral_index(
     bands: &HashMap<String, Array2<f32>>,
     index_type: &str,
 ) -> Result<Array2<f32>, String> {
     match index_type {
-        "NDVI" => Ok(ndvi(bands)),
-        "NDWI" => Ok(ndwi(bands)),
-        "NDMI" => Ok(ndmi(bands)),
-        "NDRE" => Ok(ndre(bands)),
-        "EVI" => Ok(evi(bands)),
-        "IRON_OXIDE" => Ok(iron_oxide(bands)),
-        "BIOMASS" => Ok(biomass(bands)),
+        "NDVI" => ndvi(bands),
+        "NDWI" => ndwi(bands),
+        "NDMI" => ndmi(bands),
+        "NDRE" => ndre(bands),
+        "EVI" => evi(bands),
+        "IRON_OXIDE" => iron_oxide(bands),
+        "BIOMASS" => biomass(bands),
         _ => Err(format!("unsupported spectral index: {}", index_type)),
     }
 }
 
 /// NDVI = (B08 − B04) / (B08 + B04)
 /// Uses Sentinel-2 bands: B08 (NIR), B04 (Red).
-fn ndvi(bands: &HashMap<String, Array2<f32>>) -> Array2<f32> {
-    let nir = &bands["B08"];
-    let red = &bands["B04"];
+fn ndvi(bands: &HashMap<String, Array2<f32>>) -> Result<Array2<f32>, String> {
+    let nir = require_band(bands, "B08")?;
+    let red = require_band(bands, "B04")?;
     let mut out = nir.clone();
     ndarray::azip!((out in &mut out, &n in nir, &r in red) {
         let denom = n + r;
         *out = if denom.abs() > 1e-10 { (n - r) / denom } else { f32::NAN };
     });
-    out
+    Ok(out)
 }
 
 /// NDWI = (B03 − B08) / (B03 + B08)
 /// Uses Sentinel-2 bands: B03 (Green), B08 (NIR).
-fn ndwi(bands: &HashMap<String, Array2<f32>>) -> Array2<f32> {
-    let green = &bands["B03"];
-    let nir = &bands["B08"];
+fn ndwi(bands: &HashMap<String, Array2<f32>>) -> Result<Array2<f32>, String> {
+    let green = require_band(bands, "B03")?;
+    let nir = require_band(bands, "B08")?;
     let mut out = green.clone();
     ndarray::azip!((out in &mut out, &g in green, &n in nir) {
         let denom = g + n;
         *out = if denom.abs() > 1e-10 { (g - n) / denom } else { f32::NAN };
     });
-    out
+    Ok(out)
 }
 
 /// NDMI = (B08 − B11) / (B08 + B11)
 /// Uses Sentinel-2 bands: B08 (NIR), B11 (SWIR1).
-fn ndmi(bands: &HashMap<String, Array2<f32>>) -> Array2<f32> {
-    let nir = &bands["B08"];
-    let swir = &bands["B11"];
+fn ndmi(bands: &HashMap<String, Array2<f32>>) -> Result<Array2<f32>, String> {
+    let nir = require_band(bands, "B08")?;
+    let swir = require_band(bands, "B11")?;
     let mut out = nir.clone();
     ndarray::azip!((out in &mut out, &n in nir, &s in swir) {
         let denom = n + s;
         *out = if denom.abs() > 1e-10 { (n - s) / denom } else { f32::NAN };
     });
-    out
+    Ok(out)
 }
 
 /// NDRE = (B08 − B05) / (B08 + B05)
 /// Uses Sentinel-2 bands: B08 (NIR), B05 (Red Edge).
-fn ndre(bands: &HashMap<String, Array2<f32>>) -> Array2<f32> {
-    let nir = &bands["B08"];
-    let rededge = &bands["B05"];
+fn ndre(bands: &HashMap<String, Array2<f32>>) -> Result<Array2<f32>, String> {
+    let nir = require_band(bands, "B08")?;
+    let rededge = require_band(bands, "B05")?;
     let mut out = nir.clone();
     ndarray::azip!((out in &mut out, &n in nir, &r in rededge) {
         let denom = n + r;
         *out = if denom.abs() > 1e-10 { (n - r) / denom } else { f32::NAN };
     });
-    out
+    Ok(out)
 }
 
 /// EVI = 2.5 × (B08 − B04) / (B08 + 6×B04 − 7.5×B02 + 1)
 /// Uses Sentinel-2 bands: B08 (NIR), B04 (Red), B02 (Blue).
-fn evi(bands: &HashMap<String, Array2<f32>>) -> Array2<f32> {
-    let nir = &bands["B08"];
-    let red = &bands["B04"];
-    let blue = &bands["B02"];
+fn evi(bands: &HashMap<String, Array2<f32>>) -> Result<Array2<f32>, String> {
+    let nir = require_band(bands, "B08")?;
+    let red = require_band(bands, "B04")?;
+    let blue = require_band(bands, "B02")?;
     let mut out = nir.clone();
     ndarray::azip!((out in &mut out, &n in nir, &r in red, &b in blue) {
         let denom = n + 6.0 * r - 7.5 * b + 1.0;
         *out = if denom.abs() > 1e-10 { 2.5 * (n - r) / denom } else { f32::NAN };
     });
-    out
+    Ok(out)
 }
 
 /// Iron Oxide = B04 / B02
 /// Uses Sentinel-2 bands: B04 (Red), B02 (Blue).
 /// Highlights ferric iron oxide absorption of blue light in bare soil.
-fn iron_oxide(bands: &HashMap<String, Array2<f32>>) -> Array2<f32> {
-    let red = &bands["B04"];
-    let blue = &bands["B02"];
+fn iron_oxide(bands: &HashMap<String, Array2<f32>>) -> Result<Array2<f32>, String> {
+    let red = require_band(bands, "B04")?;
+    let blue = require_band(bands, "B02")?;
     let mut out = red.clone();
     ndarray::azip!((out in &mut out, &r in red, &b in blue) {
         *out = if b.abs() > 1e-10 { r / b } else { f32::NAN };
     });
-    out
+    Ok(out)
 }
 
 /// BIOMASS = 68.67 × NDVI − 10.3
 /// AGB (kg/m²) derived from Sentinel-2 NDVI.
-fn biomass(bands: &HashMap<String, Array2<f32>>) -> Array2<f32> {
-    let nir = &bands["B08"];
-    let red = &bands["B04"];
+fn biomass(bands: &HashMap<String, Array2<f32>>) -> Result<Array2<f32>, String> {
+    let nir = require_band(bands, "B08")?;
+    let red = require_band(bands, "B04")?;
     let mut out = nir.clone();
     ndarray::azip!((out in &mut out, &n in nir, &r in red) {
         let denom = n + r;
         let ndvi = if denom.abs() > 1e-10 { (n - r) / denom } else { f32::NAN };
-        *out = if ndvi.is_nan() { f32::NAN } else { 68.67 * ndvi - 10.3 };
+        *out = if ndvi.is_finite() { 68.67 * ndvi - 10.3 } else { f32::NAN };
     });
-    out
+    Ok(out)
 }
 
 /// Parallel stats computation: sum, min, max, count of valid pixels.
@@ -242,7 +264,7 @@ fn compute_stats_par(index: &Array2<f32>, mask: &Array2<bool>) -> (f64, f32, f32
     let mut count = 0_u64;
 
     ndarray::azip!((&v in index, &m in mask) {
-        if m && !v.is_nan() {
+        if m && v.is_finite() {
             sum += v as f64;
             if v < min { min = v; }
             if v > max { max = v; }
@@ -334,6 +356,37 @@ mod tests {
     }
 
     #[test]
+    fn test_missing_band_errors_instead_of_panicking() {
+        let mut bands = HashMap::new();
+        bands.insert("B08".into(), vec![0.5, 0.6, 0.3, 0.4]);
+        // B04 intentionally omitted — must return Err, not panic.
+        let req = base_request("NDVI", bands);
+        let res = run_pipeline_spectral(&req);
+        let err = res.expect_err("missing B04 must be an error");
+        assert!(
+            err.contains("missing required band 'B04'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_non_finite_values_excluded_from_stats() {
+        let mut bands = HashMap::new();
+        bands.insert(
+            "B08".into(),
+            vec![0.5, f32::INFINITY, 0.3, f32::NEG_INFINITY],
+        );
+        bands.insert("B04".into(), vec![0.2, 0.2, 0.1, 0.1]);
+        let req = base_request("NDVI", bands);
+        let res = run_pipeline_spectral(&req).unwrap();
+        // Only the two finite pixels contribute.
+        assert_eq!(res.sample_count, 2);
+        assert!(res.mean.unwrap().is_finite());
+        assert!(res.max.unwrap().is_finite());
+        assert!(res.min.unwrap().is_finite());
+    }
+
+    #[test]
     fn test_dimension_mismatch() {
         let mut bands = HashMap::new();
         bands.insert("B08".into(), vec![0.5, 0.6]); // 2 elements, but 2x2=4 expected
@@ -352,9 +405,22 @@ mod tests {
         req.mask = Some(vec![true, false, true, false]); // left column inside
         let res = run_pipeline_spectral(&req).unwrap();
         assert_eq!(res.sample_count, 2);
-        assert!((res.valid_pixel_fraction - 0.5).abs() < 1e-6);
+        // Denominator is the farm footprint (2 inside pixels), not the
+        // full 2×2 window — both farm pixels are valid → 1.0.
+        assert!((res.valid_pixel_fraction - 1.0).abs() < 1e-6);
         // Geometry must not leak into cloud_fraction (cloud-only metric).
         assert_eq!(res.cloud_fraction, 0.0);
+    }
+
+    #[test]
+    fn test_valid_pixel_fraction_without_mask_uses_full_window() {
+        let mut bands = HashMap::new();
+        bands.insert("B08".into(), vec![0.5, 0.6, f32::NAN, 0.4]);
+        bands.insert("B04".into(), vec![0.2, 0.2, 0.1, 0.1]);
+        let req = base_request("NDVI", bands);
+        let res = run_pipeline_spectral(&req).unwrap();
+        // No geometry mask → denominator is the full 2×2 window.
+        assert!((res.valid_pixel_fraction - 0.75).abs() < 1e-6);
     }
 
     #[test]

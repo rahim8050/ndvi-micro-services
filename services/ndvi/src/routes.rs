@@ -11,7 +11,7 @@ use serde_json::json;
 use tower::limit::ConcurrencyLimitLayer;
 
 use crate::{
-    cog_reader::CogReader,
+    cog_reader::{CogReader, LonLatBBox},
     db::AppState,
     lst::run_pipeline_lst,
     metrics,
@@ -30,11 +30,19 @@ pub fn router(state: AppState) -> Router {
         .ok()
         .and_then(|val| val.parse().ok())
         .unwrap_or(32);
-    // Full S3 LST granules (~1400×1400 float grid + mask) exceed axum's
-    // default 2 MiB Json body limit and were rejected with HTTP 413.
-    let lst_body_limit: usize = std::env::var("LST_BODY_LIMIT_BYTES")
+    // Full S3 LST granules (~1400×1400 float grid + mask), cropped SIF
+    // grids, and multi-band spectral tiles all exceed axum's default
+    // 2 MiB Json body limit and were rejected with HTTP 413.
+    // JSON_BODY_LIMIT_BYTES is the shared knob; LST_BODY_LIMIT_BYTES is
+    // kept as a backward-compatible alias for the original LST-only fix.
+    let json_body_limit: usize = std::env::var("JSON_BODY_LIMIT_BYTES")
         .ok()
         .and_then(|val| val.parse().ok())
+        .or_else(|| {
+            std::env::var("LST_BODY_LIMIT_BYTES")
+                .ok()
+                .and_then(|val| val.parse().ok())
+        })
         .unwrap_or(64 * 1024 * 1024);
 
     Router::new()
@@ -49,12 +57,18 @@ pub fn router(state: AppState) -> Router {
             post(preprocess).route_layer(ConcurrencyLimitLayer::new(preprocess_concurrency_limit)),
         )
         .route("/api/v1/compute", post(compute))
-        .route("/api/v1/spectral", post(spectral))
+        .route(
+            "/api/v1/spectral",
+            post(spectral).layer(DefaultBodyLimit::max(json_body_limit)),
+        )
         .route(
             "/api/v1/lst",
-            post(lst).layer(DefaultBodyLimit::max(lst_body_limit)),
+            post(lst).layer(DefaultBodyLimit::max(json_body_limit)),
         )
-        .route("/api/v1/sif", post(sif))
+        .route(
+            "/api/v1/sif",
+            post(sif).layer(DefaultBodyLimit::max(json_body_limit)),
+        )
         .route("/api/v1/stats", post(stats))
         .route_layer(middleware::from_fn(metrics::metrics_middleware))
         .with_state(state)
@@ -149,23 +163,54 @@ async fn preprocess(Json(payload): Json<PreprocessRequest>) -> Response {
     let start = std::time::Instant::now();
     let reader = CogReader::new();
 
+    let bbox = LonLatBBox {
+        west: payload.bbox.west,
+        south: payload.bbox.south,
+        east: payload.bbox.east,
+        north: payload.bbox.north,
+    };
     let vv_href = payload.vv_href;
     let vh_href = payload.vh_href;
     let index_type = payload.index_type;
 
-    // Fetch VV and VH COG tiles concurrently
+    // Fetch VV and VH windows for the bbox concurrently (HTTP Range on
+    // remote COGs — only intersecting tiles are downloaded).
     let (vv_res, vh_res) = tokio::join!(
-        reader.read_tile(&vv_href, 0, 0),
-        reader.read_tile(&vh_href, 0, 0)
+        reader.read_bbox(&vv_href, bbox),
+        reader.read_bbox(&vh_href, bbox)
     );
 
-    let vv_data = vv_res.unwrap_or_else(|_| vec![0.1; 10000]);
-    let vh_data = vh_res.unwrap_or_else(|_| vec![0.1; 10000]);
+    let vv_win = match vv_res {
+        Ok(win) => win,
+        Err(err) => {
+            tracing::warn!(error = %err, href = %vv_href, "preprocess VV COG read failed");
+            let body = Envelope::failure("COG read error", Some(json!({"detail": err})));
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+    };
+    let vh_win = match vh_res {
+        Ok(win) => win,
+        Err(err) => {
+            tracing::warn!(error = %err, href = %vh_href, "preprocess VH COG read failed");
+            let body = Envelope::failure("COG read error", Some(json!({"detail": err})));
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+    };
 
-    let vv_raw = Array2::from_shape_vec((100, 100), vv_data).unwrap();
-    let vh_raw = Array2::from_shape_vec((100, 100), vh_data).unwrap();
+    if vv_win.width != vh_win.width || vv_win.height != vh_win.height {
+        let detail = format!(
+            "VV/VH window shape mismatch: VV {}x{}, VH {}x{}",
+            vv_win.width, vv_win.height, vh_win.width, vh_win.height
+        );
+        let body = Envelope::failure("Validation error", Some(json!({"detail": detail})));
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    }
 
-    // Parse orbit to inc_angle (mock for now, assume 40.0)
+    let vv_raw = vv_win.data;
+    let vh_raw = vh_win.data;
+
+    // 40.0 is the Python-side fallback; run_pipeline then estimates the
+    // incidence angle from the VV/VH ratio when the value is ~40.
     let inc_angle_deg = 40.0;
 
     let alpha = payload.coefficients.as_ref().map_or(0.70, |c| c.alpha);
@@ -666,5 +711,136 @@ mod lst_body_limit_tests {
 
         let response = test_app().oneshot(request).await.expect("serve");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Payload larger than axum's default 2 MiB Json body limit.
+    /// Regression: cropped SIF grids were rejected with HTTP 413.
+    #[tokio::test]
+    async fn sif_accepts_payload_over_default_2mb_limit() {
+        let width = 800usize;
+        let height = 800usize;
+        let values: Vec<Option<f32>> = (0..width * height)
+            .map(|i| Some((i % 1000) as f32 + 0.123456))
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "values": values,
+            "width": width,
+            "height": height,
+        }))
+        .expect("serialize sif payload");
+        assert!(
+            body.len() > 2 * 1024 * 1024,
+            "test payload must exceed the default 2 MiB limit, got {} bytes",
+            body.len()
+        );
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/sif")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("build request");
+
+        let response = test_app().oneshot(request).await.expect("serve");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "large SIF payload must not be rejected with 413"
+        );
+    }
+
+    /// Payload larger than axum's default 2 MiB Json body limit.
+    /// Regression: multi-band spectral tiles were rejected with HTTP 413.
+    #[tokio::test]
+    async fn spectral_accepts_payload_over_default_2mb_limit() {
+        let width = 400usize;
+        let height = 400usize;
+        let band: Vec<f32> = (0..width * height)
+            .map(|i| (i % 1000) as f32 + 0.123456)
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "bands": {
+                "B08": band,
+                "B04": band,
+            },
+            "width": width,
+            "height": height,
+            "index_type": "NDVI",
+        }))
+        .expect("serialize spectral payload");
+        assert!(
+            body.len() > 2 * 1024 * 1024,
+            "test payload must exceed the default 2 MiB limit, got {} bytes",
+            body.len()
+        );
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/spectral")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("build request");
+
+        let response = test_app().oneshot(request).await.expect("serve");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "large spectral payload must not be rejected with 413"
+        );
+    }
+
+    #[tokio::test]
+    async fn spectral_missing_band_returns_error_not_panic() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "bands": {
+                "B08": [0.5, 0.6, 0.3, 0.4],
+            },
+            "width": 2,
+            "height": 2,
+            "index_type": "NDVI",
+        }))
+        .expect("serialize");
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/spectral")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("build request");
+
+        let response = test_app().oneshot(request).await.expect("serve");
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "missing band must be a client error, not a panic/500"
+        );
+    }
+
+    /// Regression: preprocess must not fabricate tiles when the COG
+    /// read fails — it returns 400 with the reader error instead.
+    #[tokio::test]
+    async fn preprocess_returns_400_when_cog_read_fails() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "bbox": {"south": -1.0, "west": 36.0, "north": 0.0, "east": 37.0},
+            "vv_href": "s3://example/vv.tif",
+            "vh_href": "s3://example/vh.tif",
+            "orbit": "ASC",
+            "index_type": "RVI",
+        }))
+        .expect("serialize");
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/preprocess")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("build request");
+
+        let response = test_app().oneshot(request).await.expect("serve");
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "preprocess must not fabricate tiles when COG read fails"
+        );
     }
 }

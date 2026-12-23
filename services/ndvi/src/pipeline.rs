@@ -349,14 +349,14 @@ fn compute_stats(
     mask: &Array2<bool>,
     geometry_mask: Option<&Array2<bool>>,
 ) -> PreprocessResponse {
-    let mut sum = 0.0;
+    let mut sum = 0.0_f64;
     let mut min = f32::MAX;
     let mut max = f32::MIN;
     let mut count = 0;
 
     ndarray::azip!((&v in index, &m in mask) {
-        if m && !v.is_nan() {
-            sum += v;
+        if m && v.is_finite() {
+            sum += v as f64;
             if v < min { min = v; }
             if v > max { max = v; }
             count += 1;
@@ -377,7 +377,7 @@ fn compute_stats(
 
     PreprocessResponse {
         mean: if count > 0 {
-            Some((sum / (count as f32)) as f64)
+            Some(sum / count as f64)
         } else {
             None
         },

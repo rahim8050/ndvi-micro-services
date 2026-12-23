@@ -46,7 +46,7 @@ All endpoints return a consistent envelope:
 ### NDVI and SAR
 
 - `POST /api/v1/ndvi` – ingest NDVI sample (201 Created)
-- `POST /api/v1/preprocess` – calculate RVI and S1_SMI from Sentinel-1 SAR COGs (fetches VV/VH tiles with the built-in COG reader; falls back to placeholder data if the read fails, and the incidence angle is currently assumed to be 40°)
+- `POST /api/v1/preprocess` – calculate RVI and S1_SMI from Sentinel-1 SAR COGs: opens VV/VH hrefs (local path or `http(s)://`), maps the request `bbox` to a pixel window via the GeoTIFF geotransform, and reads only intersecting tiles (HTTP Range on remote COGs). Window edge is capped at 4096 px. Returns 400 when the COG cannot be opened, has no geotransform, the bbox misses the raster, or VV/VH shapes differ. Incidence angle falls back to the VV/VH-ratio estimate when the payload angle is the default 40°.
 - `POST /api/v1/compute` – calculate an index from raw pixel arrays (used by Django `RustSarEngine` as the primary integration path): `RVI` / `S1_SMI` from VV/VH, `L_RVI` from HH+HV, `NISAR_FLOOD` scored from **HH only** — both `hh` and `hv` are still required in the payload (`vv`/`vh` empty for L-band): HV feeds only the incidence-angle estimate (HH/HV dB ratio when no STAC angle asset) and the nodata valid-mask, never the flood score
 - `POST /api/v1/spectral` – optical/spectral index stats from named band arrays (e.g. `B04`, `B08`); supports cloud mask, nodata, and farm-polygon mask (used by Django `RustSpectralEngine`)
 - `POST /api/v1/stats` – sample-level statistics (mode, counts) over a flat numeric series
